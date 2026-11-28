@@ -13,7 +13,10 @@ host, in its mover's frame: the observation, the legal actions, the improved pol
 search's value of the position (`agents.zero.Experience.root`) and, once its game has ended,
 the outcome. Only decisions whose game has ended are trained on: every `ArrayZero.every` steps,
 `ArrayZero.steps` batches drawn at random from them, toward the improved policy and the value's
-target (`ArrayZero.root_value`), by `agents.zero_train.losses`.
+target (`ArrayZero.root_value`), by `agents.zero_train.losses`; the value on a share of them
+(`ArrayZero.value_share`). Before each training the network is scored on the decisions of the
+games that ended since the last, which it has never trained on: beside the training losses, the
+fresh ones show how much of what it learns holds for games it has not seen.
 
 Use it for a game with array rules, and `agents.zero_train` for one without. On Tactics under
 fog (9x9, five units a side, a network of 64 channels and 6 blocks, RTX 3080, 2026-11-16) it
@@ -74,6 +77,11 @@ class ArrayZero:
         The share of the value's target taken from the search's value of the decision's
         position, the rest from the game's outcome (`agents.zero.Experience.target`), in
         [0, 1], as `agents.zero_train.Zero.root_value`.
+    value_share : float, default 1.0
+        The share of kept decisions whose value trains, in (0, 1], each drawn as it is kept;
+        the policy trains on all. A game's decisions share one outcome, so below 1 the value
+        sees fewer of each game's positions, which it could otherwise learn by heart (as
+        AlphaGo's value network did, trained on every position of its games).
 
     Raises
     ------
@@ -94,6 +102,7 @@ class ArrayZero:
     weight_decay: float = 1e-4
     value_weight: float = 1.0
     root_value: float = 0.5
+    value_share: float = 1.0
 
     def __post_init__(self) -> None:
         for name in ("games", "simulations", "considered", "buffer", "every", "batch_size"):
@@ -106,6 +115,8 @@ class ArrayZero:
         check_real(self.weight_decay, "weight_decay", 0.0)
         check_real(self.value_weight, "value_weight", 0.0)
         check_real(self.root_value, "root_value", 0.0, 1.0)
+        if check_real(self.value_share, "value_share", 0.0, 1.0) == 0:
+            raise ValueError("value_share must be above 0")
 
 
 @dataclass(frozen=True)
@@ -134,7 +145,12 @@ class ArrayGeneration:
         Training steps taken.
     policy_loss, value_loss : float
         Mean losses over the training steps (NaN without steps): the cross-entropy of the
-        improved policy and the squared error of the value against its target.
+        improved policy and the squared error of the value against its target, over the
+        decisions whose value trains.
+    fresh_policy_loss, fresh_value_loss : float
+        The same losses, by the network as it stood before each training, on every decision of
+        the games that ended since the one before, none of them trained on yet; NaN if no game
+        ended. Far below them, the training losses come of positions learned by heart.
     target_entropy : float
         The mean entropy of the improved policies trained on (the floor of the policy's
         cross-entropy), NaN without steps.
@@ -158,6 +174,8 @@ class ArrayGeneration:
     trained: int
     policy_loss: float
     value_loss: float
+    fresh_policy_loss: float
+    fresh_value_loss: float
     target_entropy: float
     seconds: float
     next_seed: int
@@ -186,8 +204,10 @@ def train[S](
 
     Games start from seeds ``seed, seed + 1, ...`` in the order they are needed. The search
     draws its noise from `gridzero.batched.root` of ``seed``, stream 1, one stream a step;
-    batches are drawn by ``numpy.random.default_rng(seed)``. On the CPU the same arguments give
-    the same network; on a GPU the network runs in bfloat16.
+    batches are drawn by ``numpy.random.default_rng(seed)``, and the decisions whose value
+    trains (below a `ArrayZero.value_share` of 1) by ``numpy.random.default_rng((seed, 1))``.
+    On the CPU the same arguments give the same network; on a GPU the network runs in
+    bfloat16.
 
     Parameters
     ----------
@@ -264,6 +284,7 @@ def _train[S](
     games = _Games(rules, starts, settings.games, seed)
     buffer = _Buffer(settings.buffer)
     rng = np.random.default_rng(seed)
+    valued = np.random.default_rng((seed, 1))
     key = batched.stream(batched.root(seed), 1)
     step = 0
     begin = time.perf_counter()
@@ -275,14 +296,19 @@ def _train[S](
         tally = _Tally()
         sums = np.zeros(3)
         trained = 0
+        fresh = np.zeros(3)  # summed policy and value losses, and decisions
         for _ in range(settings.rounds):
             for _ in range(settings.every):
                 decided = games.decide(search, evaluate, batched.stream(key, step))
                 step += 1
-                buffer.add(decided)
+                share = settings.value_share
+                buffer.add(
+                    decided, None if share == 1 else valued.random(decided.mover.size) < share
+                )
                 ended = games.play(decided.action)
                 buffer.end(ended)
                 tally.add(decided, ended)
+            fresh += _scored(net, buffer, buffer.take_fresh(), settings, device)
             ready = buffer.ready()
             if ready.size < max(settings.warmup, 1):
                 continue
@@ -291,14 +317,16 @@ def _train[S](
                 rows = ready[np.sort(rng.integers(ready.size, size=settings.batch_size))]
                 batch = buffer.experience(rows, net.n_verbs)
                 policy, value = losses(net, batch, device, root_value=settings.root_value)
-                loss = policy.mean() + settings.value_weight * value.mean()
+                value = _valued(value, buffer.arrays["valued"][rows])
+                loss = policy.mean() + settings.value_weight * value
                 adam.zero_grad(set_to_none=True)
                 loss.backward()
                 adam.step()
-                sums += [policy.mean().item(), value.mean().item(), _entropy(batch)]
+                sums += [policy.mean().item(), value.item(), _entropy(batch)]
                 trained += 1
             net.eval()
         means = sums / trained if trained else np.full(3, np.nan)
+        fresh_means = fresh[:2] / fresh[2] if fresh[2] else np.full(2, np.nan)
         last = time.perf_counter() - start
         yield ArrayGeneration(
             generation=g + 1,
@@ -313,10 +341,46 @@ def _train[S](
             trained=trained,
             policy_loss=float(means[0]),
             value_loss=float(means[1]),
+            fresh_policy_loss=float(fresh_means[0]),
+            fresh_value_loss=float(fresh_means[1]),
             target_entropy=float(means[2]),
             seconds=last,
             next_seed=games.next_seed,
         )
+
+
+def _valued(value: torch.Tensor, valued: NDArray[np.bool_]) -> torch.Tensor:
+    """Return the mean of a batch's value losses over the decisions whose value trains.
+
+    ``value`` is float32 of shape (n,), ``valued`` bool of shape (n,); the mean is 0, with no
+    gradient to pass, if no decision of the batch is valued.
+    """
+    if valued.all():
+        return value.mean()
+    if not valued.any():
+        return value.sum() * 0.0
+    return value[torch.from_numpy(valued).to(value.device)].mean()
+
+
+def _scored(
+    net: PolicyNet,
+    buffer: _Buffer,
+    rows: NDArray[np.int64],
+    settings: ArrayZero,
+    device: torch.device,
+) -> NDArray[np.float64]:
+    """Return the summed policy and value losses of decisions, without training, and their count.
+
+    ``rows`` (int64, shape (k,)) are rows of the buffer, scored in batches of
+    `ArrayZero.batch_size`; the result is float64 of shape (3,).
+    """
+    sums = np.zeros(3)
+    with torch.no_grad():
+        for i in range(0, rows.size, settings.batch_size):
+            batch = buffer.experience(rows[i : i + settings.batch_size], net.n_verbs)
+            policy, value = losses(net, batch, device, root_value=settings.root_value)
+            sums += [policy.sum().item(), value.sum().item(), len(batch)]
+    return sums
 
 
 @dataclass(frozen=True)
@@ -444,9 +508,14 @@ class _Buffer:
         self.arrays: dict[str, NDArray[Any]] = {}
         self.written = np.zeros(size, dtype=np.int64)  # writes to each row, to know it again
         self.pending: dict[int, list[tuple[int, int, int]]] = {}  # game slot: (row, write, mover)
+        self.fresh: list[tuple[int, int]] = []  # (row, write) given an outcome since take_fresh
 
-    def add(self, decided: _Decided) -> None:
-        """Keep each decision with more than one legal action; its outcome comes later."""
+    def add(self, decided: _Decided, valued: NDArray[np.bool_] | None = None) -> None:
+        """Keep each decision with more than one legal action; its outcome comes later.
+
+        ``valued`` (bool, shape (games,)) marks the decisions whose value trains; all of them
+        by default.
+        """
         slots = np.flatnonzero(decided.legal.sum(axis=1) > 1)
         if not self.arrays:
             n = self.capacity
@@ -461,6 +530,7 @@ class _Buffer:
                 "root": np.zeros(n, np.float32),
                 "outcome": np.zeros(n, np.float32),
                 "done": np.zeros(n, bool),
+                "valued": np.zeros(n, bool),
                 "game": np.zeros(n, np.int64),
                 "ply": np.zeros(n, np.int64),
             }
@@ -470,6 +540,7 @@ class _Buffer:
             a[name][rows] = getattr(decided, name)[slots]
         a["game"][rows], a["ply"][rows] = decided.seed[slots], decided.ply[slots]
         a["outcome"][rows], a["done"][rows] = 0.0, False
+        a["valued"][rows] = True if valued is None else valued[slots]
         self.written[rows] += 1
         for slot, row in zip(slots.tolist(), rows.tolist(), strict=True):
             entry = (row, int(self.written[row]), int(decided.mover[slot]))
@@ -486,6 +557,13 @@ class _Buffer:
                     continue
                 a["outcome"][row] = 0.0 if winner < 0 else (1.0 if mover == winner else -1.0)
                 a["done"][row] = True
+                self.fresh.append((row, write))
+
+    def take_fresh(self) -> NDArray[np.int64]:
+        """Return the rows given an outcome since the last call and still theirs: shape (k,)."""
+        rows = [row for row, write in self.fresh if self.written[row] == write]
+        self.fresh = []
+        return np.array(rows, dtype=np.int64)
 
     def ready(self) -> NDArray[np.int64]:
         """Return the rows whose game has ended: shape (k,)."""

@@ -8,16 +8,17 @@ half the game's outcome, half the search's own value of the position
 the network stalled at greedy's level; with the blend it passed the MCTS teacher (9x9,
 2026-11-16). Training only: the weights are scored elsewhere.
 
-Each generation (ten trainings, about a minute on 9x9) saves the weights as
+Each generation (ten trainings, about a minute on 9x9, two on 15x15) saves the weights as
 ``{prefix}_gen_NNN.pt`` and ``{prefix}_last.pt``, AdamW's state as ``{prefix}_optimizer.pt``,
-and its figures as a line of ``{prefix}_generations.jsonl``. A run continued from another's
-prefix starts from its last weights, its optimizer, its generation count and the first seed it
-left unplayed.
+and its figures as a line of ``{prefix}_generations.jsonl``, with the losses on games not yet
+trained on beside the training ones. A run continued from another's prefix starts from its last
+weights, its optimizer, its generation count and the first seed it left unplayed.
 
 Run with ``uv run python run.py tactics.zero_arrays minutes [prefix] [board] [root_value]
-[continues]``: by default ``zero_arrays_*`` in the working directory, the 15x15 board
-(``small``, `small_rules`; ``nine`` for `nine_rules`), half the value target from the search,
-and a new network. Under ``timeout`` as a hard stop beside the time box.
+[value_share] [continues]``: by default ``zero_arrays_*`` in the working directory, the 15x15
+board (``small``, `small_rules`; ``nine`` for `nine_rules`), half the value target from the
+search, the value trained on every decision, and a new network. Under ``timeout`` as a hard
+stop beside the time box.
 """
 
 import dataclasses
@@ -45,6 +46,7 @@ def main(
     prefix: str = "zero_arrays",
     board: str = "small",
     root_value: str = "0.5",
+    value_share: str = "1",
     continues: str | None = None,
 ) -> None:
     """Train for at most ``minutes``, saving every generation.
@@ -59,6 +61,8 @@ def main(
         The rules: ``small`` (`small_rules`, 15x15) or ``nine`` (`nine_rules`, 9x9).
     root_value : str, default "0.5"
         The share of the value target taken from the search's value (`ArrayZero.root_value`).
+    value_share : str, default "1"
+        The share of decisions whose value trains (`ArrayZero.value_share`).
     continues : str, optional
         The prefix of a run to continue, on the same board.
 
@@ -78,7 +82,7 @@ def main(
     rules, searched = TacticsArrays(game), TacticsArrays(game, hidden=False)
     torch.manual_seed(SEED)
     net = PolicyNet(game, channels=CHANNELS, blocks=BLOCKS).cuda()
-    settings = ArrayZero(root_value=float(root_value))
+    settings = ArrayZero(root_value=float(root_value), value_share=float(value_share))
     optimizer = torch.optim.AdamW(
         net.parameters(), lr=settings.lr, weight_decay=settings.weight_decay
     )
@@ -122,6 +126,7 @@ def main(
             f"{g.decisions / g.seconds:.0f} decisions a second, {g.games} games "
             f"({g.plies:.0f} plies, {g.draws} draws, the first player won {won:.2f}); "
             f"buffer {g.buffer} ({g.ready} ended); policy {g.policy_loss:.3f} (target "
-            f"entropy {g.target_entropy:.3f}), value {g.value_loss:.3f}.",
+            f"entropy {g.target_entropy:.3f}), value {g.value_loss:.3f}; on games not yet "
+            f"trained on: policy {g.fresh_policy_loss:.3f}, value {g.fresh_value_loss:.3f}.",
             flush=True,
         )

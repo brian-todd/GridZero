@@ -9,7 +9,16 @@ from batched_demo import Wager
 from gridzero import batched
 from gridzero.agents.net import PolicyNet
 from gridzero.agents.zero_arrays import ArraySearch
-from gridzero.agents.zero_arrays_train import ArrayZero, _Buffer, _Decided, _Ended, _Games, train
+from gridzero.agents.zero_arrays_train import (
+    ArrayZero,
+    _Buffer,
+    _Decided,
+    _Ended,
+    _Games,
+    _scored,
+    _valued,
+    train,
+)
 from gridzero.core import LatticeSpace
 
 GAME = Wager(faces=14, waits=2)
@@ -82,6 +91,41 @@ def test_the_value_trains_toward_the_share_of_the_search_s_value_set():
 
     results, roots = trained(0.0), trained(1.0)
     assert any(not torch.equal(a, b) for a, b in zip(results, roots, strict=True))
+
+
+def test_the_value_trains_on_the_share_of_decisions_set():
+    def trained(share):
+        net = network()
+        settings = ArrayZero(**{**QUICK.__dict__, "value_share": share})
+        list(train(net, GAME, start, settings, generations=1))
+        return [p.detach() for p in net.parameters()]
+
+    every, half = trained(1.0), trained(0.5)
+    assert any(not torch.equal(a, b) for a, b in zip(every, half, strict=True))
+
+
+def test_fresh_losses_are_scored_before_the_network_trains_on_them():
+    # In one round the games play the same whatever the training that follows, so losses taken
+    # before it agree with or without training steps.
+    def fresh(steps):
+        settings = ArrayZero(**{**QUICK.__dict__, "rounds": 1, "every": 12, "steps": steps})
+        [g] = list(train(network(), GAME, start, settings, generations=1))
+        return g.fresh_policy_loss, g.fresh_value_loss, g.trained
+
+    untrained, trained = fresh(0), fresh(4)
+    assert trained[2] == 4
+    assert np.isfinite(untrained[:2]).all()
+    assert untrained[:2] == trained[:2]
+
+
+def test_fresh_losses_are_none_while_no_game_has_ended():
+    def waiting(seed):  # player 1's first wait: no game ends in one step
+        return jax.tree.map(np.asarray, GAME.start(1))
+
+    settings = ArrayZero(**{**QUICK.__dict__, "rounds": 1, "every": 1})
+    [g] = list(train(network(), GAME, waiting, settings, generations=1))
+    assert g.games == 0
+    assert np.isnan([g.fresh_policy_loss, g.fresh_value_loss]).all()
 
 
 class Even:
@@ -187,6 +231,57 @@ def test_a_decision_overwritten_while_its_game_goes_on_gets_no_outcome():
     np.testing.assert_array_equal(buffer.arrays["outcome"][:2], [1.0, -1.0])  # by mover
 
 
+def test_fresh_rows_are_those_given_an_outcome_since_the_last_take_and_still_theirs():
+    buffer = _Buffer(3)
+    buffer.add(decided([0, 1], [[1, 1], [1, 1]]))  # rows 0 and 1: games 0 and 1
+    buffer.end(ended([0], [0]))
+    np.testing.assert_array_equal(buffer.take_fresh(), [0])
+    assert buffer.take_fresh().size == 0  # taken once
+    buffer.add(decided([0, 0], [[1, 1], [0, 1]]))  # game 0's next decision takes row 2
+    buffer.add(decided([1, 1], [[0, 1], [1, 1]]))  # game 1's next takes row 0
+    buffer.end(ended([0, 1], [1, 1]))
+    np.testing.assert_array_equal(np.sort(buffer.take_fresh()), [0, 1, 2])
+
+
+def test_a_fresh_row_overwritten_before_it_is_taken_is_left_out():
+    buffer = _Buffer(2)
+    buffer.add(decided([0, 1], [[1, 1], [1, 1]]))  # rows 0 and 1: games 0 and 1
+    buffer.end(ended([0], [0]))
+    buffer.add(decided([1, 1], [[0, 1], [1, 1]]))  # game 1 takes row 0 before the take
+    np.testing.assert_array_equal(buffer.take_fresh(), [])
+
+
+def test_decisions_are_scored_alike_in_any_batch_size():
+    buffer = _Buffer(8)
+    buffer.add(decided([0, 1, 0, 1, 0], [[1, 1, 1]] * 5))
+    buffer.end(ended([0, 1, 2, 3, 4], [0, 0, 1, 1, 0]))
+    rows = buffer.take_fresh()
+    net, device = network(), torch.device("cpu")
+    one = _scored(net, buffer, rows, ArrayZero(batch_size=1), device)
+    all_ = _scored(net, buffer, rows, ArrayZero(batch_size=16), device)
+    assert one[2] == all_[2] == 5
+    np.testing.assert_allclose(one, all_, rtol=1e-6)
+
+
+def test_only_the_decisions_whose_value_trains_count_in_the_value_loss():
+    value = torch.tensor([1.0, 2.0, 3.0, 4.0], requires_grad=True)
+    assert _valued(value, np.array([True, False, True, False])).item() == 2.0
+    assert _valued(value, np.ones(4, bool)).item() == 2.5
+    none = _valued(value, np.zeros(4, bool))
+    none.backward()
+    assert none.item() == 0.0
+    assert value.grad is not None
+    assert torch.equal(value.grad, torch.zeros(4))
+
+
+def test_the_buffer_keeps_which_decisions_train_the_value():
+    buffer = _Buffer(4)
+    buffer.add(decided([0, 1, 0], [[1, 1], [0, 1], [1, 1]]), np.array([False, True, True]))
+    np.testing.assert_array_equal(buffer.arrays["valued"][:2], [False, True])  # slots 0 and 2
+    buffer.add(decided([1], [[1, 1]]))
+    assert buffer.arrays["valued"][2]  # all by default
+
+
 def test_decisions_become_experience_where_the_network_scores_them():
     buffer = _Buffer(4)
     # Local actions 0 and 2 legal, scored at places 2 and 1 of the network's 3.
@@ -224,3 +319,6 @@ def test_rates_and_shares_must_be_in_range():
         ArrayZero(root_value=1.5)
     with pytest.raises(ValueError, match="warmup"):
         ArrayZero(warmup=-1)
+    for share in (0.0, 1.5):
+        with pytest.raises(ValueError, match="value_share"):
+            ArrayZero(value_share=share)
