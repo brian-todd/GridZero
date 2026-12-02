@@ -18,7 +18,8 @@ comes second but is taken seriously.
 grids, neighborhoods, state, actions and the update loop. Beside it, `worlds` and `render`
 build planets, terrain and pictures from `core`. `game` holds the game layer beside `core`,
 `agents` what plays any game: the AlphaZero search, network and training, and MuZero's,
-and `examples/games/` four games on them: `tactics`, a two-player skirmish on hexes,
+`batched` (since 2026-11-14) `core`'s operations as JAX arrays, for rules that run for many
+states at once on the GPU, and `examples/games/` four games on them: `tactics`, a two-player skirmish on hexes,
 `in_a_row`, from tic-tac-toe to Connect Four, `voronoi`, stones placed on a planet by any
 number of players, and `colonies`, orders on a planet under fog of war, resolved by `core`'s
 loop. `game` plays any number of players on any space since
@@ -35,10 +36,19 @@ src/gridzero/game/    games beside simulations: the Game and Player protocols, P
                       series, records, replay, tally, ladder, fairness, board helpers (boards.py)
 src/gridzero/agents/  players of any game: a uniform one, Observable, Revealable, Learnable and
                       Frame, the AlphaZero search (zero.py), its network (net.py) and training
-                      (zero_train.py), MuZero's world model (muzero.py, muzero_net.py,
-                      muzero_train.py), imitation (imitate.py), PPO (ppo.py), exact values of
-                      small games (exact.py); Torch only in the networks and the training
-                      modules, which the package doesn't import
+                      (zero_train.py), the same search as arrays, for batches of decisions on
+                      the GPU (zero_arrays.py), and its training with self-play wholly on the
+                      GPU (zero_arrays_train.py), MuZero's world model (muzero.py,
+                      muzero_net.py, muzero_train.py), imitation (imitate.py), PPO (ppo.py),
+                      exact values of small games (exact.py); Torch only in the networks and
+                      the training modules, and JAX only in zero_arrays.py and
+                      zero_arrays_train.py, none of which the package imports
+src/gridzero/batched/ core for many states at once, in JAX: operators (operators.py), moves
+                      on any space and sight and paths around a cell of a lattice
+                      (queries.py), dice (dice.py), a state's fields as arrays (states.py),
+                      intents and their resolver (intents.py), the loop (loop.py), the
+                      ArrayRules and ArrayGame protocols (games.py); only
+                      agents/zero_arrays.py and agents/zero_arrays_train.py import it
 src/gridzero/worlds/  Planet (planet.py), optional terrain (terrain.py), noise and relief
                       (noise.py)
 src/gridzero/         render.py (globes, maps, flat maps, cell polygons, text)
@@ -55,7 +65,9 @@ tests/                mirrors src/ and examples/. Shared fixtures and factories 
                       conftest.py, shared State classes in demo.py, the fake game and the checks
                       every game runs in game_demo.py, those every simulation's model runs in
                       model_demo.py, the test game of agents and check_learnable in
-                      agents_demo.py, and helpers the Tactics tests import in tactics_demo.py
+                      agents_demo.py, the checks every game's array rules and every
+                      simulation's phases in arrays run, and a fake game as arrays, in
+                      batched_demo.py, and helpers the Tactics tests import in tactics_demo.py
 benchmarks/           timing scripts, run as modules (python -m benchmarks.bench): bench.py times
                       both paths and the step target
 ```
@@ -79,8 +91,14 @@ taskset -c 4 uv run python -m benchmarks.bench   # timings, pinned to one perfor
 - Python 3.15. Run Python only through `uv run`, never `pip install`.
 - Add dependencies only with `uv add` or `uv add --dev`, and **ask before adding one**.
 - We build on what is already locked: NumPy, SciPy, Numba, Matplotlib, pandas and
-  scikit-learn. Torch and CUDA are available. GPU work in `core` is deferred; the networks of
-  `agents` train on the GPU (RTX 3080, 10 GB: mind the memory) and play on the CPU.
+  scikit-learn. Torch and CUDA are available, and JAX (`jax[cuda13]`, added on 2026-11-13 for
+  rules and searches that run in batches on the GPU): only `gridzero.batched`, the search on
+  it and its training (`agents/zero_arrays.py`, `agents/zero_arrays_train.py`) and a model's
+  array rules (an example's `arrays.py`) import it. GPU work in `core` is deferred;
+  the networks of `agents` train on the GPU (RTX 3080, 10 GB: mind the memory) and play on the
+  CPU. JAX takes most of the GPU's memory when it starts: set
+  `XLA_PYTHON_CLIENT_PREALLOCATE=false` where Torch shares the GPU. The tests run JAX on the
+  CPU (`JAX_PLATFORMS=cpu`, set in `tests/conftest.py`).
   JupyterLab is a dev tool, kept for when notebooks return.
 
 ## Code style
@@ -274,6 +292,55 @@ def pull(x: NDArray[np.float32], op: NeighborOperator) -> NDArray[np.float32]:
   displacement. **They don't work on the sphere.**
 - **GPU (Torch, RTX 3080) is deferred for `core`.** It is slower than the CPU on small grids.
   Networks are another matter: AlphaZero and MuZero train on it.
+- **Rules as arrays on the GPU** (JAX 0.12, RTX 3080, Tactics on 15x15, 2026-11-14): whole games
+  of random play, deployment included, step at 2.2 million a second for 1,024 games at once, 6.7
+  million for 4,096 and 8.2 million for 16,384 (a step: the legal mask, an action, the next
+  state), and at 1.6, 3.2 and 3.4 million with the mover's observation; the Python game does
+  4,000 on a core. A network answers 58,000 positions a second, so batches of rules are bound
+  by the network, not the rules.
+  - Under `vmap` every branch runs for every state: a step costs the sum of its branches, so
+    bound the work by small constants (the tiles a unit may enter, the archers that may fire),
+    never by the board, and keep a search of the board out of the rules (the reason an engineer's
+    build is a rule about seven tiles).
+  - Keep state per piece, not per cell, where a search stores states: Tactics' is 854 bytes.
+    Store narrow integers and widen them to int32 inside a step.
+  - Geometry is tables by lattice offset, filled once by `core` (`batched.patch`): the rules
+    only gather. The complete rules compile in 3 to 5 seconds.
+  - Converting a state to JAX arrays costs tens of microseconds a field on the GPU: keep
+    states as NumPy arrays (JAX takes them as they are), stack them, and move a batch once.
+- **The search in arrays** (`agents.zero_arrays`, the same machine, a network of 64 channels
+  and 6 blocks in bfloat16, 2026-11-14): 100,000 to 110,000 simulations a second for 1,024 to
+  4,096 decisions at once, at 64 or at 256 simulations each, where the network alone answers
+  130,000 positions: the tree, the rules and the observations cost a fifth on top.
+  `agents.zero` in 24 processes around one GPU server did 2,200. 4,096 trees of 257 nodes take
+  3.5 GB, and a search compiles in 17 to 26 seconds.
+  - **Keep a tree out of a loop's carry.** Under `vmap` a `while_loop` selects its whole carry
+    at every iteration. Backing values up through parent pointers, the tree in the carry, cost
+    three times the network at 256 simulations (32,000 a second). Recording the path on the
+    way down and adding along it in one scatter costs nothing that grows with the tree.
+  - Donate the trees' buffers to the compiled step (`jax.jit(..., donate_argnums=0)`), or
+    every simulation copies them. Donate only where the result has the same shapes: JAX warns
+    of buffers it could not reuse, and the tests make warnings errors.
+  - A step's outcomes are its rules run once per pattern of hits (8 for Tactics), every
+    simulation: with the forced steps and the observation, still a small part of the fifth.
+    Fog's bookkeeping, never taken on a belief, cost 17% more (88,000 a second at 256).
+  - **Self-play under fog on the GPU** (2026-11-15): real states, beliefs, the search and the
+    step all on the device, finished games refilled from starts made once: 1,460 decisions a
+    second for 1,024 games at 64 simulations, 390 for 2,048 at 256, about 21,000 and 5,600
+    games an hour.
+  - **AlphaZero's training in arrays** (`agents.zero_arrays_train`, 2026-11-16, 9x9 under
+    fog, 1,024 games at 64 simulations): about 2,700 decisions a second with training every
+    16 steps, so training costs self-play little; a start made as each game ends, 1 ms a
+    start on 9x9 and 5 ms on 25x25, costs it nothing worth a pool. The search compiles in the
+    first generation, about 20 seconds.
+- **A simulation in arrays** (`batched.Simulation`, the same machine, 2026-11-14; the planet's
+  evolution, 32 traits on 2,562 cells, 200 steps a run): 85,000 to 99,000 steps a second for 4
+  to 16 planets at once, 64,000 for 64 and 30,000 for 1,024, where `core` does 590 on one core
+  and 3,100 at best on the whole CPU (8 processes; 24 do 1,400, each run ten times slower
+  than alone: its arrays of 32 x 2,562 float64 are bound by memory, not by cores). So a batch
+  on the GPU is about 30 times the CPU, and a small batch is the fastest: the GPU is bound by
+  memory too, each step passing over every run's arrays some twenty times. One run alone
+  already does 45,000 steps a second there; a model of a few hundred cells would not gain.
 
 ## Grids: facts worth knowing
 
@@ -369,6 +436,10 @@ def pull(x: NDArray[np.float32], op: NeighborOperator) -> NDArray[np.float32]:
   - **fast path equals reference:** test modules of operations with fast paths run every test
     on both paths, with `pytestmark = pytest.mark.usefixtures("each_impl")`. `test_kernels.py`
     compares the two paths' outcomes (results bit for bit, or the same error) on hard inputs,
+  - **arrays equal the reference:** a function of `gridzero.batched` against `core`'s, a
+    game's array rules against the game with `check_array_game` (`tests/batched_demo.py`),
+    a simulation's phases in arrays against its model step by step with `check_array_model`,
+    and the search in arrays against `agents.zero`'s tree, given the same judge and noise,
   - **determinism:** the same seed gives identical arrays, and different seeds give different
     arrays,
   - **bounds:** no negative amounts after resolution, and no flow into masked cells.
@@ -511,6 +582,61 @@ The rules below are the ones to keep in mind while writing code.
   the same error. NaN payloads and NumPy's warnings are exempt. Random draws come only from
   NumPy, kernels are serial, and `implementation(...)` is the one switch, with no keyword per
   call.
+- **Rules as arrays are a second engine, not a third implementation** (`gridzero.batched`,
+  2026-11-14). `core`, and a model written on it, stay the reference: players, ladders,
+  experiments' scores, pages and tests read them. An array version is written per model, with
+  `jax.numpy`, where batches pay: self-play, searches, sweeps over seeds and parameters.
+  - **Every function takes one state.** A batch is that function under `jax.vmap`, compiled
+    by `jax.jit`. Shapes never depend on the state.
+  - **What equal means:** integers and booleans are `core`'s bit for bit, on the GPU too;
+    floats to float32's precision. A batched function is tested against `core`'s function of
+    the same name.
+  - **Its own dice:** draws come from JAX's generators (`batched.root`, `stream`, `d`), named
+    by step as the loop names its streams. An array model is the same model with other dice:
+    equal to its reference given equal dice, not per seed. A step is `apply(state, action,
+    dice)`, a pure function of its dice, and `step` rolls them.
+  - **A game's array rules are an `ArrayGame`,** a class beside the game (`arrays.py`, built
+    from the game's own value, so parameters stay in one place): a `State` of arrays in fixed
+    shapes, local actions small enough to keep per node of a search, converters both ways, and
+    the game's dice read back from the positions it made. Its tests run `check_array_game`,
+    which holds it to the game ply by ply, and whole games of every rule variant. What runs in
+    batches asks only for its JAX half, `ArrayRules`.
+  - **A game that hides is played whole in arrays too** (Tactics under fog): the real
+    position steps as the game steps it, and `view(state, player)` (`ArrayRules.view`, the
+    state itself in a game that hides nothing) gives a side's belief, as `Game.view` does,
+    with a seed of its own. A search plays beliefs, which hide nothing:
+    the rules for it are built without the hidden bookkeeping (`TacticsArrays(game,
+    hidden=False)`), since under `vmap` every branch costs, taken or not.
+  - **Dice a search should weigh are outcomes, not draws.** `outcomes(state, action, dice)`
+    lists the states a step may lead to with their exact chances (an attack that hits or
+    misses), and reads from `dice` only what has too many outcomes to list (an order of
+    turns). The search in arrays (`agents.zero_arrays`) visits a step's outcomes in
+    proportion to their chances, so an action's value is its expectation, and takes forced
+    steps (one legal action) without a node. It is `agents.zero`'s search otherwise, and
+    tested against it.
+  - **The network stays in Torch.** A search in arrays hands each batch of observations to an
+    evaluator through DLPack, where it lies on the GPU (`net.NetArrayEvaluator`), and reads
+    the scores back the same way: one network definition, one set of weights.
+  - **AlphaZero trains one way, on either engine.** `agents.zero_train` plays self-play in
+    processes on the CPU, for a game with only its `Game`; `agents.zero_arrays_train` plays it
+    wholly on the GPU, for a game with array rules. Both keep decisions as
+    `agents.zero.Experience` and train them by `zero_train.losses`: the improved policy, and
+    a value target of the game's outcome blended with the search's own value of the position
+    (`root_value`, 0.5 by default: `Experience.target`). On outcomes alone, the value of
+    Tactics under fog never learned to steer the search, and AlphaZero stalled at greedy's
+    level; with half the target from the search it passed the MCTS teacher (2026-11-16).
+  - **A simulation's array rules are its phases once more,** in a class beside the model
+    (`arrays.py`: `EvolutionArrays(model).phases()`, built from the model's own value). A rule
+    is declared with `batched.phase` as `core.phase` declares one, reads `batched.Fields`
+    (the state's arrays keyed by field, `s[WorldState.people]`, a JAX tree that stacks) and
+    returns `batched`'s intents, which `batched.resolve` applies as `core.resolve` does.
+    `batched.Simulation(space, phases)` steps one run; `jax.vmap` runs the batch. The start is
+    the model's (`batched.fields(model.start(space, seed))`). What a traced rule cannot do
+    is written another way: a phase that returns `None` before some step returns its intent
+    with nothing in it, and a derived field is computed again from its fields.
+  - No new way to describe anything: spaces, neighborhoods, fields, intents and phases keep
+    their meaning and their names. Tables come from `core`'s public functions, never from a
+    second copy of the geometry.
 - **Tilings are data:** adding a tiling means a new `_Tiling` record in `core/lattice.py`, not a
   new class.
 - **Simulations and games are data:** a frozen dataclass of parameters builds the state, the

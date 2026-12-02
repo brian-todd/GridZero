@@ -37,8 +37,10 @@ turn to face any direction, and end its turn.
   arrow opens the wall for a knight's charge.
 - **Terrain:** a wall blocks movement and sight, and rubble blocks movement only. In place of its
   attack, an engineer may raise an adjacent tile a step (open, rubble, wall) or lower it a step.
-  Not on a unit or the point, and a build may not cut any living unit or the point off from the
-  rest, counting walls and rubble as blocked and ignoring units.
+  Not on a unit or the point, and not on an open tile between two arcs of open tiles: going
+  around it, its open neighbors must come in one run (walls, rubble and the board's edge aside,
+  units ignored). So no build can cut a unit or the point off from the rest, and a gap in a
+  line of walls can't be closed even where there is another way around.
 
 **The point.** At the end of each round, a unit standing on the center tile takes it for its side,
 which keeps it until an enemy stands there at a round's end. So walking through captures nothing,
@@ -79,6 +81,22 @@ every round, engaged until the round ends, no fog), which the findings below dat
 found under. `small_rules()` gives quick games on a 15x15 board, with homes 3 rows deep and 3 rounds to
 hold: at 4, greedy players ended only 5% of games there by holding, at 3 a quarter.
 
+**The rules once more, as arrays** (`arrays.py`, `TacticsArrays`): the same rules as JAX functions of
+one position of fixed shape (`gridzero.batched`), which compile and run for thousands of games at
+once on a GPU, for self-play and searches at a scale the Python game can't reach. They play any
+position, under fog too: legal actions are the mover's belief's, a move stops before a unit it
+didn't know of, and each side remembers where it last saw the other's (`TacticsArrays.view` gives
+a side's belief). A search plays only beliefs, so `TacticsArrays(game, hidden=False)` leaves that
+bookkeeping out, a sixth of a search's time. Units are slots by uid, and an
+action names a target near the acting unit: 133 local actions under the default rules on any board,
+where the game has 18 verbs times every tile. Stats, caps and bonuses are read from the same
+`Tactics` value, so a variant by parameters needs no new code; a new mechanic is written twice.
+`Tactics` stays the game: players, ladders and pages read it, and the tests hold the arrays to it
+ply by ply, given its dice. The arrays roll JAX's own dice, so they don't repeat a game of a seed.
+For a search they also list a step's outcomes: every way its attacks may hit and miss (8 at most
+under the default rules: three archers firing at a walk), each with its exact chance, so that the
+search in arrays (`gridzero.agents.zero_arrays`) weighs a hit against a miss instead of rolling.
+
 ## Players
 
 - `RandomPlayer`: a legal action at random, ending a unit's turn now and then.
@@ -110,6 +128,7 @@ hold: at 4, greedy players ended only 5% of games there by holding, at 3 a quart
 | `tactics.fog [weights] [starts] [size] [simulations]` | What fog changes: greedy against itself in the open and under fog, a second knight's worth with and without its longer sight, and a code player's record both ways |
 | `tactics.watch [start] [prefix] [players...]` | One game, decision by decision, in a window or a GIF (random, greedy, sitter, search) |
 | `tactics.zero_scratch <minutes> [prefix] ...` | AlphaZero on a 15x15 board, from scratch or after imitating greedy, in a time box, with endings, picks and work by generation |
+| `tactics.zero_arrays <minutes> [prefix] [board] [root_value] [value_share] [continues]` | AlphaZero with self-play wholly on the GPU, 1,024 games at once, under fog, from scratch or continuing a run, on 15x15 or 9x9, its value trained half on outcomes and half on the search's own value, on every decision or a share of them; weights and figures each generation, with the losses on games not yet trained on |
 | `tactics.ppo <minutes> [prefix] [starts] [games] [taught] [entropy]` | A network warmed up by PPO self-play on 15x15 after imitating greedy, a quarter of its games against greedy, in a time box, scored alone against greedy as it goes |
 | `tactics.zero_check <weights> [starts] [simulations] [rivals...]` | The AlphaZero player on saved weights against the network alone, greedy or search |
 
@@ -120,6 +139,91 @@ self-play on the GPU.
 ## What we found
 
 Everything dated before 2026-11-10 was measured without fog (`fog=False`), which was the game then.
+
+**The rules as arrays** (2026-11-14, `arrays.py`; RTX 3080, JAX 0.12.0.1, 15x15).
+
+- **They are the game:** 4,000 games played by `Tactics` (random play that likes the rarer verbs,
+  and greedy for up to 95% of the decisions), from the first unit placed, under five sets of rules
+  (fog and none, 9x9, the earlier kinds, every flag turned): 952,548 plies, 44,957 attacks of which
+  2,460 deferred and 38 strikes of a brace, 22,842 swaps, 17,868 tiles built or broken, every way
+  to end. At each ply the legal actions, both sides' observations (bit for bit) and every field of
+  the next position, given the game's rolls: no difference. The same on the GPU for 24 games.
+- **Speed:** random play of whole games, deployment included, with the engine's own dice, in steps
+  a second (a step: the legal actions, one of them, the next position):
+
+  | Games at once | Rules | With the mover's observation |
+  |---|---|---|
+  | 1,024 | 2.2 million | 1.6 million |
+  | 4,096 | 6.7 million | 3.2 million |
+  | 16,384 | 8.2 million | 3.4 million |
+
+  The Python game takes about 250 us for a step and its legal actions on one core (119 and 129 us
+  under fog, `benchmarks/tactics.py` that day): 4,000 a second. A network of the size we train
+  answers 58,000 positions a second on the same GPU (102,000 in bf16), so the rules are no longer
+  what a search waits for. They compile in 3 to 5 seconds, and a position is 854 bytes.
+- **The search on them** (`gridzero.agents.zero_arrays`, the same day and machine; the network of
+  the PPO warm-up, 64 channels and 6 blocks, in bfloat16 through `NetArrayEvaluator`):
+  - It is `agents.zero`'s search. Given the same network and the same Gumbel noise, 25 positions
+    from deployment to late battle, one of them a belief under fog, at 32 and at 200 simulations:
+    the same visits and the same action on every one, and policies, values and each action's
+    mean value to 2e-5 (float32 against float64), against `agents.zero`'s own tree with only its
+    dice changed from rolled to weighed.
+  - What weighing changes: on 48 battle positions where an attack is on offer, at 128
+    simulations without noise, it picks the action `agents.zero` picks with rolled dice on 47,
+    its value of the position lies 0.003 away and its policy 0.016 (total variation). Two
+    searches of `agents.zero` with different dice lie 0.0025 and 0.022 apart: weighing is within
+    the noise of rolling, and has none of its own.
+  - Simulations a second, each a walk down the tree, the rules, an observation and the network:
+
+    | Decisions at once | 64 simulations | 256 simulations | JAX's memory |
+    |---|---|---|---|
+    | 1,024 | 100,000 | 99,000 | 1.4 GB |
+    | 2,048 | | 106,000 | 1.9 GB |
+    | 4,096 | 111,000 | 108,000 | 3.5 GB |
+
+    The network alone answers 128,000 to 133,000 positions a second, so the search costs a fifth
+    on top of it. `agents.zero` on this game did 2,200 simulations a second in 24 processes
+    around one GPU server. 4,096 decisions at 256 simulations take 9.7 seconds: 400,000 searched
+    decisions in a quarter of an hour. A search compiles in 17 to 26 seconds.
+- **Fog in arrays** (2026-11-15, the same machine): real games under fog, from the first unit
+  placed, are the game's ply by ply (62 games, 18,526 plies, of them 3 moves stopped by a unit
+  the mover didn't know of and 163 changes to what a side remembers, besides cases built by
+  hand). Self-play under fog then runs on the GPU from start to finish: real states stepped by
+  the whole rules, each mover's belief searched by the rules without fog's bookkeeping, finished
+  games refilled from starts made once. 1,024 games at 64 simulations take 1,460 decisions a
+  second and 2,048 at 256 take 390, about 21,000 and 5,600 games an hour at 250 plies a game,
+  where `agents.zero` in 24 processes played 840 at 64. Searching with the whole rules instead
+  costs 17% (106,000 simulations a second against 88,000 at 256).
+- **AlphaZero learns once its value learns** (2026-11-16, the same machine, `nine_rules`: 9x9,
+  five a side; the loop now in `tactics.zero_arrays`, then run from a script of its own; each
+  figure 96 games on `EVAL_SEED`, both seats). From random weights, its value trained on outcomes alone, the
+  network with 64 simulations of search rose to greedy's level in about 100 minutes (51% against
+  greedy, 27% against the search player at 50 simulations) and stayed there for 80 more: its
+  search added 2 points to the network alone, and 256 or 1,024 simulations nothing. With the
+  network's prior and the search player's rollouts as the value, the same search played 76%
+  against greedy and 47% against the search player: the value was what held it. A heavier value
+  loss on outcomes made it worse (15% against the search player after an hour). A target half
+  the outcome and half the search's own value of the position took it, from the 180-minute
+  weights, to 53% against the search player in an hour and 74% in three (73% against it at 100
+  simulations, 59% at 200; 86% against greedy, 79% for the network alone), still climbing:
+  about six hours of one GPU in all. On 9x9 the sides never lose sight of each other, so fog hid
+  nothing there; on 15x15 it hides units for more than half of each game.
+- **On 15x15 under fog the value learns its games by heart** (2026-11-16/17, `small_rules`,
+  `tactics.zero_arrays` from random weights for 4 hours, 111 generations; each figure 48 games
+  on `EVAL_SEED`, both seats). Random was swept within 2 hours; the network alone reached 25%
+  against greedy, and with 64 simulations of search 23% against greedy and 12% against the
+  search player: the search added nothing. Every game, in self-play as between greedy players
+  or search players, ended by a kill or a hold in 5 or 6 rounds. The value, 0.02 from its
+  target in training, was a coin flip before round 5 on games it had not seen (the winner's
+  sign right 53% of the time, a squared error of 1.09 where saying 0 scores 1.0), and right
+  85% of the time in rounds 5 to 8: some 200 decisions of a game share one outcome, and each
+  was trained on about 3.5 times. Self-play never deferred an attack, which greedy and the
+  search player do in most games. Since then each generation is scored on the games not yet
+  trained on, and `value_share` trains the value on a share of the decisions.
+- **Routes cost whole numbers since that day** (`game.py`): a step 1024 and a watched tile 1 more,
+  where it was 1 and 0.001. Sums of such fractions depend on their order from 6 steps on, so among
+  routes with as many watched tiles the tie could go to rounding instead of the lowest cell. No
+  kind of the default rules moves that far, and no game kept as a test changed.
 
 **Fog** (2026-11-10, `tactics.fog` with the fit code player, 15x15, 96 games a line, where about 5
 wins is noise; the scouting lines also on 25x25 with 480 games).
@@ -351,6 +455,14 @@ as greedy does in these rosters.
   gives up about 10 to 20 points of 100 by fielding one knight. Knights nearly always die, and pay for it: 5 damage
   each a game, against 3 to 4 for others.
 - **The engineer is about an archer,** perhaps a little less, even played by those who build.
+- **Where an engineer may build is a rule about seven tiles since 2026-11-14:** an open tile with
+  one run of open tiles around it. Before, any open tile whose closing cut no unit or the point
+  off could be closed, which took a search of the board; the new rule also refuses a tile between
+  two arcs that are joined the long way round, so a gap can be narrowed to one tile but never
+  closed. Measured under the old rule that day, on 15x15: the tiles the new rule takes away were
+  0.6% of greedy's options to build on open tiles (384 games) and 2.2-2.4% of the search player's
+  and the code player's (144 games), and of the 257 builds those two played on open tiles, none
+  was one. Results above are from before the change.
 - **Its own pick:** free to choose, the code player always fields 5 footsoldiers, 2 knights and a captain, no archers
   or engineers, so no shots or tiles in self-play, and deploys them itself in the 99-93 above. This probably follows
   its value's weight on hit points, not tested, and does no harm, perhaps through the second knight.
@@ -399,5 +511,6 @@ experiment can make any more. `zero_check` still plays saved full-size weights.
 | `code_player.py` | `CodeEvaluator`, `HAND_PICKED`, `value_features`, `move_features`, `look_ahead` |
 | `lessons.py` | `Lessons`, `lessons_of`, `positions_of`, `teach`: a search player's games kept to fit to |
 | `fit.py` | `fit`, `cases_of`, `FitScore`, `playing`: a code player's constants fit to those games and scored, and those that play |
-| `match.py` | `EVAL_SEED`, `small_rules`, `summarize`, `balance` |
+| `match.py` | `EVAL_SEED`, `small_rules`, `nine_rules`, `summarize`, `balance` |
+| `arrays.py` | `TacticsArrays`, `State`, `Dice`: the rules as JAX arrays, for batches of games on the GPU, under fog too, with a side's belief (`view`) and a step's outcomes and their chances for a search |
 | `text.py`, `pictures.py` | Events and summaries as text; boards drawn as hexes |
