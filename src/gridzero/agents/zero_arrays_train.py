@@ -8,15 +8,17 @@ running game's decision in one batch, steps every real state, and replaces each 
 with a new start. A game that hides something is played whole: each decision is searched from
 what its mover is shown (`ArrayRules.view`), with rules for positions that hide nothing.
 
-Every decision with more than one legal action is kept, in a replay buffer of the latest on the
-host, in its mover's frame: the observation, the legal actions, the improved policy, the
-search's value of the position (`agents.zero.Experience.root`) and, once its game has ended,
-the outcome. Only decisions whose game has ended are trained on: every `ArrayZero.every` steps,
-`ArrayZero.steps` batches drawn at random from them, toward the improved policy and the value's
-target (`ArrayZero.root_value`), by `agents.zero_train.losses`; the value on a share of them
-(`ArrayZero.value_share`). Before each training the network is scored on the decisions of the
-games that ended since the last, which it has never trained on: beside the training losses, the
-fresh ones show how much of what it learns holds for games it has not seen.
+Every decision searched in full with more than one legal action is kept, in a replay buffer of
+the latest on the host, in its mover's frame: the observation, the legal actions, the improved
+policy, the search's value of the position (`agents.zero.Experience.root`) and, once its game
+has ended, the outcome. Only decisions whose game has ended are trained on: every
+`ArrayZero.every` steps, `ArrayZero.steps` batches drawn at random from them, toward the
+improved policy and the value's target (`ArrayZero.root_value`), by `agents.zero_train.losses`;
+the value on a share of them (`ArrayZero.value_share`). Before each training the network is
+scored on the decisions of the games that ended since the last, which it has never trained on:
+beside the training losses, the fresh ones show how much of what it learns holds for games it
+has not seen. A share of the steps may be searched with fewer simulations, only to move their
+games along, and not kept (`ArrayZero.full_share`, playout cap randomization).
 
 Use it for a game with array rules, and `agents.zero_train` for one without. On Tactics under
 fog (9x9, five units a side, a network of 64 channels and 6 blocks, RTX 3080, 2026-11-16) it
@@ -37,7 +39,7 @@ import torch
 from numpy.typing import NDArray
 
 from gridzero import batched
-from gridzero.agents.net import NetArrayEvaluator, PolicyNet, channels_last
+from gridzero.agents.net import NetArrayEvaluator, PolicyNet, channels_last, compiled
 from gridzero.agents.zero import Experience
 from gridzero.agents.zero_arrays import ArrayEvaluator, ArraySearch
 from gridzero.agents.zero_train import _entropy, losses
@@ -77,6 +79,16 @@ class ArrayZero:
         The share of the value's target taken from the search's value of the decision's
         position, the rest from the game's outcome (`agents.zero.Experience.target`), in
         [0, 1], as `agents.zero_train.Zero.root_value`.
+    full_share : float, default 1.0
+        The share of self-play steps searched in full, with ``simulations``, in (0, 1], each
+        step drawn: the others are searched with ``fast_simulations``, noise included, only to
+        move their games along, and none of their decisions is kept (playout cap
+        randomization, as KataGo's): more games for the same evaluations, each decision kept
+        searched in full. A step is one decision of every game, so all games share a step's
+        cap.
+    fast_simulations : int, default 16
+        Simulations of a step not searched in full, at least 1, and at most ``simulations``
+        when ``full_share`` is below 1.
     value_share : float, default 1.0
         The share of kept decisions whose value trains, in (0, 1], each drawn as it is kept;
         the policy trains on all. A game's decisions share one outcome, so below 1 the value
@@ -102,6 +114,8 @@ class ArrayZero:
     weight_decay: float = 1e-4
     value_weight: float = 1.0
     root_value: float = 0.5
+    full_share: float = 1.0
+    fast_simulations: int = 16
     value_share: float = 1.0
 
     def __post_init__(self) -> None:
@@ -115,6 +129,14 @@ class ArrayZero:
         check_real(self.weight_decay, "weight_decay", 0.0)
         check_real(self.value_weight, "value_weight", 0.0)
         check_real(self.root_value, "root_value", 0.0, 1.0)
+        if check_real(self.full_share, "full_share", 0.0, 1.0) == 0:
+            raise ValueError("full_share must be above 0")
+        fast = check_int(self.fast_simulations, "fast_simulations", minimum=1)
+        if self.full_share < 1 and fast > self.simulations:
+            raise ValueError(
+                f"fast_simulations must be at most simulations ({self.simulations}), "
+                f"got {self.fast_simulations}"
+            )
         if check_real(self.value_share, "value_share", 0.0, 1.0) == 0:
             raise ValueError("value_share must be above 0")
 
@@ -129,6 +151,8 @@ class ArrayGeneration:
         Generations done, from 1.
     decisions : int
         Decisions searched: one per game a step.
+    full : int
+        Of those, the ones searched in full (`ArrayZero.full_share`).
     kept : int
         Of those, the ones with more than one legal action, kept in the buffer.
     games : int
@@ -164,6 +188,7 @@ class ArrayGeneration:
 
     generation: int
     decisions: int
+    full: int
     kept: int
     games: int
     wins: tuple[int, ...]
@@ -205,9 +230,12 @@ def train[S](
     Games start from seeds ``seed, seed + 1, ...`` in the order they are needed. The search
     draws its noise from `gridzero.batched.root` of ``seed``, stream 1, one stream a step;
     batches are drawn by ``numpy.random.default_rng(seed)``, and the decisions whose value
-    trains (below a `ArrayZero.value_share` of 1) by ``numpy.random.default_rng((seed, 1))``.
+    trains (below a `ArrayZero.value_share` of 1) by ``numpy.random.default_rng((seed, 1))``,
+    and the steps searched in full (below a `ArrayZero.full_share` of 1) by
+    ``numpy.random.default_rng((seed, 2))``.
     On the CPU the same arguments give the same network; on a GPU the network runs in
-    bfloat16.
+    bfloat16, compiled (`net.compiled`) to judge self-play and to train, so the first
+    generation also compiles it.
 
     Parameters
     ----------
@@ -269,22 +297,30 @@ def _train[S](
 ) -> Iterator[ArrayGeneration]:
     """Run the generations of `train` once its arguments are checked."""
     device = channels_last(net)
+    fast = compiled(net)  # judges self-play and trains; scoring's batches of any size stay eager
     adam = optimizer
     if adam is None:
         adam = torch.optim.AdamW(
             net.parameters(), lr=settings.lr, weight_decay=settings.weight_decay
         )
+    searching = rules if searched is None else searched
     search = ArraySearch(
-        rules if searched is None else searched,
-        simulations=settings.simulations,
-        considered=settings.considered,
-        noise=True,
+        searching, simulations=settings.simulations, considered=settings.considered, noise=True
     )
-    evaluate = NetArrayEvaluator(net)
+    quick = search  # searches the steps not searched in full
+    if settings.full_share < 1:
+        quick = ArraySearch(
+            searching,
+            simulations=settings.fast_simulations,
+            considered=settings.considered,
+            noise=True,
+        )
+    evaluate = NetArrayEvaluator(fast)
     games = _Games(rules, starts, settings.games, seed)
     buffer = _Buffer(settings.buffer)
     rng = np.random.default_rng(seed)
     valued = np.random.default_rng((seed, 1))
+    capped = np.random.default_rng((seed, 2))
     key = batched.stream(batched.root(seed), 1)
     step = 0
     begin = time.perf_counter()
@@ -299,15 +335,19 @@ def _train[S](
         fresh = np.zeros(3)  # summed policy and value losses, and decisions
         for _ in range(settings.rounds):
             for _ in range(settings.every):
-                decided = games.decide(search, evaluate, batched.stream(key, step))
+                full = settings.full_share == 1 or capped.random() < settings.full_share
+                decided = games.decide(
+                    search if full else quick, evaluate, batched.stream(key, step)
+                )
                 step += 1
                 share = settings.value_share
-                buffer.add(
-                    decided, None if share == 1 else valued.random(decided.mover.size) < share
-                )
+                if full:
+                    buffer.add(
+                        decided, None if share == 1 else valued.random(decided.mover.size) < share
+                    )
                 ended = games.play(decided.action)
                 buffer.end(ended)
-                tally.add(decided, ended)
+                tally.add(decided, ended, full)
             fresh += _scored(net, buffer, buffer.take_fresh(), settings, device)
             ready = buffer.ready()
             if ready.size < max(settings.warmup, 1):
@@ -316,7 +356,7 @@ def _train[S](
             for _ in range(settings.steps):
                 rows = ready[np.sort(rng.integers(ready.size, size=settings.batch_size))]
                 batch = buffer.experience(rows, net.n_verbs)
-                policy, value = losses(net, batch, device, root_value=settings.root_value)
+                policy, value = losses(fast, batch, device, root_value=settings.root_value)
                 value = _valued(value, buffer.arrays["valued"][rows])
                 loss = policy.mean() + settings.value_weight * value
                 adam.zero_grad(set_to_none=True)
@@ -331,6 +371,7 @@ def _train[S](
         yield ArrayGeneration(
             generation=g + 1,
             decisions=tally.decisions,
+            full=tally.full,
             kept=tally.kept,
             games=tally.games,
             wins=tuple(tally.wins),
@@ -603,13 +644,15 @@ class _Tally:
     """What a generation's self-play did."""
 
     def __init__(self) -> None:
-        self.decisions = self.kept = self.games = self.draws = self.plies = 0
+        self.decisions = self.full = self.kept = self.games = self.draws = self.plies = 0
         self.wins = [0, 0]  # by player: the search is for two
 
-    def add(self, decided: _Decided, ended: _Ended) -> None:
-        """Count a step's decisions and the games it ended."""
+    def add(self, decided: _Decided, ended: _Ended, full: bool) -> None:
+        """Count a step's decisions, searched in full or not, and the games it ended."""
         self.decisions += decided.legal.shape[0]
-        self.kept += int((decided.legal.sum(axis=1) > 1).sum())
+        if full:
+            self.full += decided.legal.shape[0]
+            self.kept += int((decided.legal.sum(axis=1) > 1).sum())
         self.games += ended.slots.size
         self.plies += int(ended.plies.sum())
         for w in ended.winner.tolist():

@@ -128,7 +128,7 @@ search in arrays (`gridzero.agents.zero_arrays`) weighs a hit against a miss ins
 | `tactics.fog [weights] [starts] [size] [simulations]` | What fog changes: greedy against itself in the open and under fog, a second knight's worth with and without its longer sight, and a code player's record both ways |
 | `tactics.watch [start] [prefix] [players...]` | One game, decision by decision, in a window or a GIF (random, greedy, sitter, search) |
 | `tactics.zero_scratch <minutes> [prefix] ...` | AlphaZero on a 15x15 board, from scratch or after imitating greedy, in a time box, with endings, picks and work by generation |
-| `tactics.zero_arrays <minutes> [prefix] [board] [root_value] [value_share] [continues]` | AlphaZero with self-play wholly on the GPU, 1,024 games at once, under fog, from scratch or continuing a run, on 15x15 or 9x9, its value trained half on outcomes and half on the search's own value, on every decision or a share of them; weights and figures each generation, with the losses on games not yet trained on |
+| `tactics.zero_arrays <minutes> [prefix] [board] [root_value] [value_share] [simulations] [full_share] [fast] [continues]` | AlphaZero with self-play wholly on the GPU, 1,024 games at once, under fog, from scratch or continuing a run, on 15x15 or 9x9, its value trained half on outcomes and half on the search's own value, on every decision or a share of them, each step searched in full or, for a share of them, with fewer simulations and not kept (playout cap randomization); weights and figures each generation, with the losses on games not yet trained on |
 | `tactics.ppo <minutes> [prefix] [starts] [games] [taught] [entropy]` | A network warmed up by PPO self-play on 15x15 after imitating greedy, a quarter of its games against greedy, in a time box, scored alone against greedy as it goes |
 | `tactics.zero_check <weights> [starts] [simulations] [rivals...]` | The AlphaZero player on saved weights against the network alone, greedy or search |
 
@@ -220,6 +220,15 @@ Everything dated before 2026-11-10 was measured without fog (`fog=False`), which
   was trained on about 3.5 times. Self-play never deferred an attack, which greedy and the
   search player do in most games. Since then each generation is scored on the games not yet
   trained on, and `value_share` trains the value on a share of the decisions.
+- **Playout cap randomization doubles self-play's decisions** (2026-12-04, `tactics.zero_arrays`
+  on `nine_rules` for 7 minutes, a laptop's RTX 3050 Ti, the network compiled). With 25% of
+  steps searched in full at 64 simulations and the rest at 16, not kept, self-play played
+  1,880-2,270 decisions a second against 980 with every step in full, and about 2x the games
+  a minute: about 520 against 250, games running about 225 plies either way (decisions a
+  second over plies a game; a generation that holds the first wave of games, all started
+  together, ends more than that). It keeps about
+  half as many decisions a second to train on. Throughput only: whether it trains a stronger
+  network per hour is for a longer run on the desktop, scored by `tactics.zero_check`.
 - **Routes cost whole numbers since that day** (`game.py`): a step 1024 and a watched tile 1 more,
   where it was 1 and 0.001. Sums of such fractions depend on their order from 6 steps on, so among
   routes with as many watched tiles the tie could go to rounding instead of the lowest cell. No

@@ -12,6 +12,7 @@ from gridzero.agents.net import (
     NetPlayer,
     PolicyNet,
     _Block,
+    compiled,
     judgements,
     observations,
     read,
@@ -205,6 +206,35 @@ def test_a_net_evaluator_guides_self_play_on_squares():
     experience, played = self_play(GAME, player, [0, 1], keep=1.0)
     assert len(experience) == sum(p.kept for p in played) > 0
     assert all(p.final.over for p in played)
+
+
+def test_a_network_on_the_cpu_is_not_compiled():
+    net = small_net()
+    assert compiled(net) is net
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_compiled_network_judges_and_trains_as_the_network_does():
+    net = small_net().cuda()
+    fast = compiled(net)
+    assert fast is not net
+    assert fast.n_verbs == net.n_verbs
+    _, obs = observations(GAME, [GAME.start(0), GAME.start(1)])
+    fast.eval()
+    assert not net.training
+    scores, value = NetArrayEvaluator(fast)(obs)
+    want_scores, want_value = NetArrayEvaluator(net)(obs)
+    torch.testing.assert_close(scores, want_scores, rtol=0, atol=2e-2)  # bfloat16, fused
+    torch.testing.assert_close(value, want_value, rtol=0, atol=2e-2)
+    fast.train()
+    assert net.training
+    before = [p.detach().clone() for p in net.parameters()]
+    adam = torch.optim.SGD(net.parameters(), lr=0.1)
+    logits, value = fast(torch.from_numpy(obs).cuda().float() / 255)
+    (logits.square().mean() + value.square().mean()).backward()
+    adam.step()
+    assert any(not torch.equal(a, b) for a, b in zip(before, net.parameters(), strict=True))
 
 
 def test_unpack_reads_bits_packed_by_numpy(rng):

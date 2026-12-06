@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import jax
 import numpy as np
@@ -71,15 +71,49 @@ def test_a_generation_plays_keeps_and_trains():
     assert any(not torch.equal(a, b) for a, b in zip(before, net.parameters(), strict=True))
 
 
-def test_the_same_seed_trains_the_same_network():
+@pytest.mark.parametrize("full_share", [1.0, 0.5])
+def test_the_same_seed_trains_the_same_network(full_share):
+    settings = replace(QUICK, full_share=full_share, fast_simulations=2)
+
     def trained(seed):
         net = network()
-        list(train(net, GAME, start, QUICK, generations=2, seed=seed))
+        list(train(net, GAME, start, settings, generations=2, seed=seed))
         return [p.detach() for p in net.parameters()]
 
     first, again, other = trained(3), trained(3), trained(4)
     assert all(torch.equal(a, b) for a, b in zip(first, again, strict=True))
     assert any(not torch.equal(a, b) for a, b in zip(first, other, strict=True))
+
+
+def test_steps_not_searched_in_full_move_their_games_but_keep_nothing():
+    settings = replace(QUICK, full_share=1e-9, fast_simulations=2)
+    [g] = list(train(network(), GAME, start, settings, generations=1))
+    assert g.decisions == QUICK.games * QUICK.rounds * QUICK.every
+    assert g.full == g.kept == g.buffer == g.trained == 0
+    assert g.games > 0
+
+
+def test_a_share_of_steps_is_searched_in_full_and_only_theirs_kept():
+    settings = replace(QUICK, every=8, full_share=0.5, fast_simulations=2)
+    [g] = list(train(network(), GAME, start, settings, generations=1))
+    assert 0 < g.full < g.decisions
+    assert g.full % QUICK.games == 0  # a step's cap is every game's
+    assert 0 < g.kept <= g.full
+    assert g.buffer == g.kept
+
+
+def test_steps_not_searched_in_full_search_with_their_own_simulations():
+    # With one simulation the action played is the noise's pick; with four the search's values
+    # (a gamble 0.7, a draw 0.5) move it, so the games end otherwise.
+    def played(fast, full_share=1e-9):
+        # no training steps: every run plays on the same network
+        settings = replace(QUICK, every=8, steps=0, full_share=full_share, fast_simulations=fast)
+        [g] = list(train(network(), GAME, start, settings, generations=1))
+        return g.games, g.wins, g.draws, g.plies
+
+    assert played(1) != played(4)
+    # At the full budget a fast step plays as a full one: the same noise, from the same keys.
+    assert played(QUICK.simulations) == played(QUICK.simulations, full_share=1.0)
 
 
 def test_the_value_trains_toward_the_share_of_the_search_s_value_set():
@@ -303,7 +337,17 @@ def test_two_legal_actions_scored_at_one_place_raise():
 
 
 @pytest.mark.parametrize(
-    "name", ["games", "simulations", "considered", "buffer", "every", "batch_size", "rounds"]
+    "name",
+    [
+        "games",
+        "simulations",
+        "considered",
+        "buffer",
+        "every",
+        "batch_size",
+        "rounds",
+        "fast_simulations",
+    ],
 )
 def test_counts_must_be_positive_integers(name, not_an_integer):
     with pytest.raises((TypeError, ValueError), match=name):
@@ -322,3 +366,8 @@ def test_rates_and_shares_must_be_in_range():
     for share in (0.0, 1.5):
         with pytest.raises(ValueError, match="value_share"):
             ArrayZero(value_share=share)
+        with pytest.raises(ValueError, match="full_share"):
+            ArrayZero(full_share=share)
+    with pytest.raises(ValueError, match="fast_simulations"):
+        ArrayZero(simulations=8, full_share=0.5, fast_simulations=9)
+    ArrayZero(simulations=8, fast_simulations=9)  # unused while every step is searched in full

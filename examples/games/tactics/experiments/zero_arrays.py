@@ -15,9 +15,11 @@ trained on beside the training ones. A run continued from another's prefix start
 weights, its optimizer, its generation count and the first seed it left unplayed.
 
 Run with ``uv run python run.py tactics.zero_arrays minutes [prefix] [board] [root_value]
-[value_share] [continues]``: by default ``zero_arrays_*`` in the working directory, the 15x15
-board (``small``, `small_rules`; ``nine`` for `nine_rules`), half the value target from the
-search, the value trained on every decision, and a new network. Under ``timeout`` as a hard
+[value_share] [simulations] [full_share] [fast] [continues]``: by default ``zero_arrays_*`` in
+the working directory, the 15x15 board (``small``, `small_rules`; ``nine`` for `nine_rules`),
+half the value target from the search, the value trained on every decision, 64 simulations a
+decision, every step searched in full (``full_share`` below 1: the rest with ``fast``
+simulations and not kept, `ArrayZero.full_share`), and a new network. Under ``timeout`` as a hard
 stop beside the time box.
 """
 
@@ -47,6 +49,9 @@ def main(
     board: str = "small",
     root_value: str = "0.5",
     value_share: str = "1",
+    simulations: str = "64",
+    full_share: str = "1",
+    fast: str = "16",
     continues: str | None = None,
 ) -> None:
     """Train for at most ``minutes``, saving every generation.
@@ -63,6 +68,12 @@ def main(
         The share of the value target taken from the search's value (`ArrayZero.root_value`).
     value_share : str, default "1"
         The share of decisions whose value trains (`ArrayZero.value_share`).
+    simulations : str, default "64"
+        Simulations of a decision searched in full (`ArrayZero.simulations`).
+    full_share : str, default "1"
+        The share of steps searched in full and kept (`ArrayZero.full_share`).
+    fast : str, default "16"
+        Simulations of the other steps (`ArrayZero.fast_simulations`).
     continues : str, optional
         The prefix of a run to continue, on the same board.
 
@@ -82,7 +93,13 @@ def main(
     rules, searched = TacticsArrays(game), TacticsArrays(game, hidden=False)
     torch.manual_seed(SEED)
     net = PolicyNet(game, channels=CHANNELS, blocks=BLOCKS).cuda()
-    settings = ArrayZero(root_value=float(root_value), value_share=float(value_share))
+    settings = ArrayZero(
+        simulations=int(simulations),
+        root_value=float(root_value),
+        full_share=float(full_share),
+        fast_simulations=int(fast),
+        value_share=float(value_share),
+    )
     optimizer = torch.optim.AdamW(
         net.parameters(), lr=settings.lr, weight_decay=settings.weight_decay
     )
@@ -123,7 +140,8 @@ def main(
         won = g.wins[0] / g.games if g.games else float("nan")
         print(
             f"Generation {number} at {(time.perf_counter() - start) / 60:.1f} min: "
-            f"{g.decisions / g.seconds:.0f} decisions a second, {g.games} games "
+            f"{g.decisions / g.seconds:.0f} decisions a second ({g.full} searched in full), "
+            f"{g.games} games "
             f"({g.plies:.0f} plies, {g.draws} draws, the first player won {won:.2f}); "
             f"buffer {g.buffer} ({g.ready} ended); policy {g.policy_loss:.3f} (target "
             f"entropy {g.target_entropy:.3f}), value {g.value_loss:.3f}; on games not yet "

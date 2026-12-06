@@ -333,6 +333,13 @@ def pull(x: NDArray[np.float32], op: NeighborOperator) -> NDArray[np.float32]:
     16 steps, so training costs self-play little; a start made as each game ends, 1 ms a
     start on 9x9 and 5 ms on 25x25, costs it nothing worth a pool. The search compiles in the
     first generation, about 20 seconds.
+  - **The network compiled** (`net.compiled`, `torch.compile`, 2026-12-04, a laptop's RTX
+    3050 Ti, 64 channels and 6 blocks): 1.26-1.36x the positions a second of eager bfloat16
+    alone, as fast as its convolutions' matrix products, so nothing more is left in bfloat16.
+    In self-play's loop under fog (9x9, 1,024 games, 64 simulations), a call took 10.6 ms
+    against 12.9, and a round 1.14x less time with training, 1.17x without. The network is
+    65-70% of that loop, the tree and rules 23-26%, training 6-10%: a faster engine could give
+    at most 1.3-1.4x more games with this network.
 - **A simulation in arrays** (`batched.Simulation`, the same machine, 2026-11-14; the planet's
   evolution, 32 traits on 2,562 cells, 200 steps a run): 85,000 to 99,000 steps a second for 4
   to 16 planets at once, 64,000 for 64 and 30,000 for 1,024, where `core` does 590 on one core
@@ -625,6 +632,10 @@ The rules below are the ones to keep in mind while writing code.
     (`root_value`, 0.5 by default: `Experience.target`). On outcomes alone, the value of
     Tactics under fog never learned to steer the search, and AlphaZero stalled at greedy's
     level; with half the target from the search it passed the MCTS teacher (2026-11-16).
+    Playout cap randomization (`ArrayZero.full_share`, 2026-12-04: a share of the steps
+    searched in full and kept, the rest searched with fewer simulations and dropped) is in
+    `zero_arrays_train` only, until an experiment shows it pays; then `zero_train` gets it too.
+    The network is compiled on the GPU there (`net.compiled`).
   - **A simulation's array rules are its phases once more,** in a class beside the model
     (`arrays.py`: `EvolutionArrays(model).phases()`, built from the model's own value). A rule
     is declared with `batched.phase` as `core.phase` declares one, reads `batched.Fields`
